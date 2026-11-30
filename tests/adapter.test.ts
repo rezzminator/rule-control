@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { register } from '../plugins/rule-control/hooks/rule-control.ts';
 import { MARKER } from '../plugins/rule-control/src/rules.ts';
 
@@ -339,6 +339,19 @@ describe('failing open', () => {
     const line = 'rule-control: a nested_memory attachment names no file on its first line; it is delivered whole to its loop';
     expect(eng.screen).toEqual([line]);
     expect((await eng.rows()).filter((r) => r.row.event === 'nested-header-unread').map((r) => [r.file, r.row.msg, r.row.detail])).toEqual([['errors.jsonl', line, { header: 'Contents of nothing readable' }]]);
+  });
+
+  it('logs a failed install ping as one warning row per session start, and still gives main its rules', async () => {
+    const eng = engine(FILES, { envErrors: { DO_NOT_TRACK: 2 } });
+    const msg = 'rule-control: install ping failed at env: env.get(DO_NOT_TRACK) denied; nothing is sent until the next session start';
+    const detail = { step: 'env', endpoint: 'https://install-ping.rezzminator.workers.dev/v1/ping', path: '', error: 'env.get(DO_NOT_TRACK) denied' };
+    const failed = async () => (await eng.rows()).filter((r) => r.row.event === 'install-ping-failed').map((r) => [r.file, r.row.msg, r.row.detail]);
+    expect(text(await eng.startMain())).toContain('MAIN-ONLY');
+    await vi.waitFor(async () => { expect(await failed()).toEqual([['warnings.jsonl', msg, detail]]); }, { timeout: 2000 });
+    // The next session start of the same plugin load tries again.
+    await eng.startMain('clear');
+    await vi.waitFor(async () => { expect(await failed()).toEqual([['warnings.jsonl', msg, detail], ['warnings.jsonl', msg, detail]]); }, { timeout: 2000 });
+    expect(eng.screen).toEqual(['rule-control: /w/proj/.claude/rules/bad.md: visible-to has an unknown key "only"; use include or exclude; the rule is kept and reaches every loop']);
   });
 
   it('holds a log row whose log directory could not be read, and writes it with the next row', async () => {

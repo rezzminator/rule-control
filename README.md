@@ -62,6 +62,8 @@ claude plugin marketplace add rezzminator/rule-control
 claude plugin install rule-control@professor
 ```
 
+Optional: to send no anonymous install count, set `RULE_CONTROL_INSTALL_PING_OFFLINE=1` (or `DO_NOT_TRACK=1`) in the environment Claude Code starts with: your shell profile, or the `env` block of `~/.claude/settings.json`. See [Install count](#install-count).
+
 <details>
 <summary>From a checkout, or from inside a session</summary>
 
@@ -155,7 +157,7 @@ A loop is given its rules as one block of hook context, opened by `rule-control:
 
 ### classic.SessionStart
 
-At every main-chat start (startup, resume, clear, compact, fork) reads the rules again and gives the main chat the targeted rules that name `main`. A compaction's start goes to the loop the compaction named instead (below).
+At every main-chat start (startup, resume, clear, compact, fork) reads the rules again and gives the main chat the targeted rules that name `main`. A compaction's start goes to the loop the compaction named instead (below). Each start also starts the [install count](#install-count) in the background, never waiting for it.
 
 ### prompt.context
 
@@ -186,13 +188,30 @@ Rows append to `errors.jsonl`, `warnings.jsonl`, `info.jsonl` and `debug.jsonl` 
 | Level | Events |
 | --- | --- |
 | error, also on screen | `frontmatter-problem`, `rule-unreadable`, `rules-dir-unlisted`, `user-tier-skipped`, `discovery-failed`, `imports-kept`, `context-rewritten`, `agent-list-failed`, `loop-unresolved`, `nested-header-unread`, `hook-threw` |
-| warning | `compaction-unpaired` |
+| warning | `compaction-unpaired`, `install-ping-failed` |
 | info | `delivered`: a loop given its targeted rules, with their paths |
 | debug | `shared-filtered`, `withheld`, `engine-loop` |
 
 A missing rules directory is no error and logs nothing. Each problem with a rule file is logged once per plugin load, however often the rule is read.
 
 The log writer is the plugin's own logging module (`src/plugin-log.ts`): rows stay within 4096 bytes, files and directories are private (0600, 0700), a level file over 20 MiB rotates through five generations, and a failed write keeps its rows for the next one.
+
+## Install count
+
+At each session start, rule-control sends at most one anonymous ping per UTC day, in the
+background, to `https://install-ping.rezzminator.workers.dev/v1/ping`, so the project can count real installs; the
+session start never waits for it. The ping carries exactly: a random id (a UUIDv4 generated once and kept in
+`${XDG_STATE_HOME:-$HOME/.local/state}/rule-control/install-id`, never derived from the machine or you), the product
+`rule-control`, the version from the plugin's manifest, the OS and CPU architecture (read with `uname -s -m`), an
+empty plugin list, and the event: `install` until a ping is stored, `daily` after that. The day of the last stored
+ping is kept beside the id in `install-ping-day`; both files are private (0600, in a 0700 directory). The counter
+stores one row per day and id, with the country Cloudflare places the request in (a two-letter code); it never stores your IP address, user name or request headers, and the ping carries
+no rule, prompt, path or session data. The start that creates the id says once on screen that the count is on.
+
+Set `RULE_CONTROL_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` (any value but `0` or `false`) to turn it off: nothing
+is sent and no file is created. Nothing is sent under CI (`CI` set to anything but `0` or `false`, or
+`GITHUB_ACTIONS=true`) or from rule-control's own tests. A failed ping is logged as an `install-ping-failed` warning
+and not retried until the next session start.
 
 ## ⚠️ Limits
 
@@ -211,7 +230,7 @@ The log writer is the plugin's own logging module (`src/plugin-log.ts`): rows st
 
 ## ❓ FAQ
 
-**Does it cost anything?** At each main-chat start, one directory listing per rules directory and one read per rule file. Per sub-agent, one lookup in the session's agent list for its type. No model call, no network request. Each nonempty log write runs one short shell process.
+**Does it cost anything?** At each main-chat start, one directory listing per rules directory and one read per rule file. Per sub-agent, one lookup in the session's agent list for its type. No model call. One small network request a day at most, the [install count](#install-count). Each nonempty log write runs one short shell process.
 
 **Why not put the text in the agent's own prompt?** That works for an agent file you own. It cannot reach the main chat, a built-in agent or a plugin's agent, and one rule cannot cover a family of agents by glob. The two combine.
 

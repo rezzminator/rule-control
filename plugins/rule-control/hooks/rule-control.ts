@@ -1,6 +1,7 @@
 import type { EngineInterface, HookFailure, Register } from 'claude-code';
 import { levelRow, PLUGIN_LOG_HOLD_ROWS, pluginLogDir, PluginLogQueue, type PluginLogLevel } from '../src/plugin-log.ts';
 import { AgentTypes } from '../src/agent-types.ts';
+import { installPingSend, type InstallPingIo } from '../src/install-ping.ts';
 import { ancestorDirs, nestedPath, render, rulesFor, splitShared, targeted, type Rule, type Tier } from '../src/rules.ts';
 import { admits, MAIN, readRule } from '../src/visible-to.ts';
 
@@ -36,6 +37,8 @@ type State = {
   /** Problems already logged, one row each per module life. */
   reported: Set<string>;
   log: LogState;
+  /** True while a session start's install ping is in flight: a start meanwhile begins none. */
+  pinging: boolean;
 };
 
 function message(error: unknown): string {
@@ -213,8 +216,45 @@ function unpair(state: State, key: string): void {
   if (at >= 0) state.compacting.splice(at, 1);
 }
 
+// The install ping's engine, built here so no `$` crosses an import (Claude Code before 2.1.309 refuses that);
+// $.env.get takes only a literal name, so the offline switch's name is spelled here.
+function installPingIo($: EngineInterface): InstallPingIo {
+  return {
+    root: () => $.plugin.root,
+    env: {
+      offline: () => $.env.get('RULE_CONTROL_INSTALL_PING_OFFLINE'),
+      doNotTrack: () => $.env.get('DO_NOT_TRACK'),
+      ci: () => $.env.get('CI'),
+      githubActions: () => $.env.get('GITHUB_ACTIONS'),
+      xdgStateHome: () => $.env.get('XDG_STATE_HOME'),
+      home: () => $.env.get('HOME'),
+    },
+    exists: (path) => $.fs.exists(path),
+    read: (path) => $.fs.read(path),
+    run: (argv, timeoutMs) => $.process.run(argv, { timeoutMs }),
+    now: () => $.clock.now(),
+    sleep: (ms) => $.clock.sleep(ms),
+    fetch: (url, init) => $.http.fetch(url, init),
+    log: (text) => $.ui.log(text),
+  };
+}
+
+// The anonymous install count, at each session start with none in flight (its day file sends one a day): started
+// and never awaited, so it delays and fails no hook; a failure is one warning row, and the next session start tries again.
+function installPingStart($: EngineInterface, state: State): void {
+  if (state.pinging) return;
+  state.pinging = true;
+  const retry = 'nothing is sent until the next session start';
+  installPingSend(installPingIo($)).then((result) => {
+    const failure = result.failure;
+    if (failure !== undefined) plog($, state, 'warning', 'install-ping-failed', `${PLUGIN}: install ping failed at ${failure.step}: ${failure.error}; ${retry}`, 'installPingStart', { ...failure });
+  }, (error) => {
+    plog($, state, 'warning', 'install-ping-failed', `${PLUGIN}: install ping failed: ${message(error)}; ${retry}`, 'installPingStart', { error: message(error) });
+  }).finally(() => { state.pinging = false; });
+}
+
 function newState(): State {
-  return { nested: new Map(), mainGiven: new Set(), compacting: [], startGen: 0, contextGen: 0, types: new AgentTypes(), reported: new Set(), log: { work: Promise.resolve(), held: [], failing: false } };
+  return { nested: new Map(), mainGiven: new Set(), compacting: [], startGen: 0, contextGen: 0, types: new AgentTypes(), reported: new Set(), log: { work: Promise.resolve(), held: [], failing: false }, pinging: false };
 }
 
 export const register: Register = (on) => {
@@ -223,6 +263,7 @@ export const register: Register = (on) => {
   // Main's targeted rules, at every start: startup, resume, clear, compact, fork, read fresh each time.
   // A compaction's start goes to the loop its session.compact named: a sub-agent's leaves main's state alone.
   on('classic.SessionStart', async ($, e, next) => {
+    installPingStart($, state);
     const loop = e.source === 'compact' ? state.compacting.splice(0) : [MAIN];
     if (loop.length !== 1) {
       report($, state, 'warning', 'compaction-unpaired', `${PLUGIN}: ${loop.length === 0 ? 'a compaction rule-control did not see (a hook above it answered it)' : `${loop.length} overlapping compactions`} started a loop it cannot name; that loop is given every targeted rule`, 'classic.SessionStart', { loops: loop });
