@@ -2,6 +2,14 @@
 
 Every release of rule-control. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `rule-control--v<version>`, with a GitHub release carrying the section below.
 
+## [0.2.0] — 2026-12-01
+
+### Added
+
+- An anonymous install count: at each session start, in the background and never delaying it, rule-control sends at most one ping per UTC day carrying a random id (a UUIDv4 kept in `${XDG_STATE_HOME:-$HOME/.local/state}/rule-control/install-id`, never derived from the machine or you), the plugin's version, and the OS and CPU architecture. It carries no rule, prompt, path or session data. The session start that creates the id says once on screen that the count is on.
+- Set `RULE_CONTROL_INSTALL_PING_OFFLINE=1` or `DO_NOT_TRACK=1` (any value but `0` or `false`) in the environment Claude Code starts with to turn it off: nothing is sent and no file is created. Nothing is sent under CI (`CI` set to anything but `0` or `false`, or `GITHUB_ACTIONS=true`).
+- A failed ping is logged as an `install-ping-failed` warning and retried at the next session start. The README's "Install count" section says exactly what is sent and stored.
+
 ## [0.1.3] — 2026-11-14
 
 ### Changed
