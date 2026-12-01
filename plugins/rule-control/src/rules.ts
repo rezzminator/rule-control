@@ -1,6 +1,6 @@
 // Which rules a loop receives, pure: the rules this plugin delivers itself,
 // the files the shared instruction context keeps, and the text a loop is given.
-import { admits, admitsAll, MAIN, type Filter } from './visible-to.ts';
+import { admits, admitsAll, MAIN, type Filter } from './visible-to';
 
 export type Tier = 'user' | 'project';
 
