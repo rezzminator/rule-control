@@ -1,19 +1,24 @@
 import type { EngineInterface, HookFailure, Register } from 'claude-code';
-import { levelRow, PLUGIN_LOG_HOLD_ROWS, pluginLogDir, PluginLogQueue, type PluginLogLevel } from '../src/plugin-log.ts';
-import { AgentTypes } from '../src/agent-types.ts';
-import { installPingSend, type InstallPingIo } from '../src/install-ping.ts';
-import { ancestorDirs, nestedPath, render, rulesFor, splitShared, targeted, type Rule, type Tier } from '../src/rules.ts';
-import { admits, MAIN, readRule } from '../src/visible-to.ts';
+import { levelRow, PLUGIN_LOG_HOLD_ROWS, pluginLogDir, PluginLogQueue, type PluginLogIo, type PluginLogLevel } from '../src/plugin-log';
+import { AgentTypes } from '../src/agent-types';
+import { compactionStart, compactStartNamesLoop } from '../src/compaction';
+import { installPingSend, type InstallPingIo } from '../src/install-ping';
+import { ancestorDirs, nestedPath, render, rulesFor, splitShared, targeted, type Rule, type Tier } from '../src/rules';
+import { admits, MAIN, readRule } from '../src/visible-to';
 
 // Thin adapter: every decision lives in src/. Claude Code answers the shared
 // instruction context once for every loop, so a targeted rule leaves it and
 // reaches each loop it names on its own: main at each SessionStart, a sub-agent
 // at SubagentStart. A compaction drops what a loop was given; Claude Code then
-// fires SessionStart (compact) into the compacted loop with nothing naming it,
-// so each session.compact, which names its loop, is paired with the next one.
+// fires SessionStart (compact) into the compacted loop, naming a sub-agent in its
+// agent_id from 2.1.330 on; before it nothing names the loop, so each
+// session.compact, which names its loop, is paired with the next start.
 // A failure is logged with its context and the rule goes on reaching every loop.
 
 const PLUGIN = 'rule-control';
+/** One plugin log write's bound: past the writer's lock wait (about 10 s), so a contended write waits the holder out
+ * rather than being cut short inside its append, which would write its rows twice. */
+const PLUGIN_LOG_TIMEOUT_MS = 15_000;
 
 type Snapshot = { rules: Map<string, Rule>; byAlias: Map<string, Rule> };
 /** `held`: rows built while no queue could be made, written by the first that can, oldest first. */
@@ -30,6 +35,8 @@ type State = {
   dropped?: Set<string>;
   /** The loops compacting (an agent id, or `main`), oldest first, each waiting for its SessionStart (compact). */
   compacting: string[];
+  /** Whether this engine's SessionStart (compact) names its loop; read once, at the first start. */
+  namesLoop?: Promise<boolean>;
   /** Bumped by each start and each failure, so a hook that outlived its budget changes nothing. */
   startGen: number;
   contextGen: number;
@@ -70,7 +77,7 @@ function plog($: EngineInterface, state: State, level: PluginLogLevel, event: st
     if (log.held.length > PLUGIN_LOG_HOLD_ROWS) log.held.shift();
     log.queue ??= new PluginLogQueue(pluginLogDir(await $.env.get('PLUGIN_LOG_DIR'), await $.env.get('HOME'), PLUGIN), PLUGIN);
     for (const row of log.held.splice(0)) log.queue.add(row);
-    const result = await log.queue.flush((argv) => $.process.run(argv, { timeoutMs: 5000 }));
+    const result = await log.queue.flush(pluginLogIo($));
     if (result.screen !== undefined) show($, result.screen);
     log.failing = false;
   }).catch((error) => {
@@ -78,6 +85,19 @@ function plog($: EngineInterface, state: State, level: PluginLogLevel, event: st
     if (!log.failing) show($, held > 0 ? `plugin log unavailable: ${message(error)}; ${held} ${held === 1 ? 'row is' : 'rows are'} held for the next write` : `plugin log unavailable: ${message(error)}; the ${event} row is not written`);
     log.failing = true;
   });
+}
+
+// The plugin log's host doors; the writer runs each process in `/` for an absolute log directory, so a removed
+// session directory never fails its spawn.
+function pluginLogIo($: EngineInterface): PluginLogIo {
+  return {
+    run: async (argv, cwd) => {
+      try { return await $.process.run(argv, cwd === undefined ? { timeoutMs: PLUGIN_LOG_TIMEOUT_MS } : { cwd, timeoutMs: PLUGIN_LOG_TIMEOUT_MS }); }
+      catch (error) { throw new Error(`$.process.run failed: ${message(error)}`); }
+    },
+    read: (path) => $.fs.read(path),
+    stat: (path) => $.fs.stat(path),
+  };
 }
 
 // One row per distinct problem per module life: a rule read at every start would repeat it.
@@ -211,6 +231,18 @@ async function handOn<R extends { additionalContext?: string[] }>($: EngineInter
   return { ...result, additionalContext: [...(result.additionalContext ?? []), render(give)] };
 }
 
+// Whether this engine's compaction start names its loop; an engine whose version cannot be read (one too old for
+// $.session.version) is taken as one whose start names none.
+async function engineNamesLoop($: EngineInterface, state: State): Promise<boolean> {
+  try {
+    const version = await $.session.version();
+    return compactStartNamesLoop(version.base ?? version.version);
+  } catch (error) {
+    report($, state, 'debug', 'engine-version-unreadable', `${PLUGIN}: reading the Claude Code version failed: ${message(error)}; each compaction is paired with the next start, as before 2.1.330`, 'classic.SessionStart', { error: message(error) });
+    return false;
+  }
+}
+
 function unpair(state: State, key: string): void {
   const at = state.compacting.lastIndexOf(key);
   if (at >= 0) state.compacting.splice(at, 1);
@@ -261,15 +293,22 @@ export const register: Register = (on) => {
   const state = newState();
 
   // Main's targeted rules, at every start: startup, resume, clear, compact, fork, read fresh each time.
-  // A compaction's start goes to the loop its session.compact named: a sub-agent's leaves main's state alone.
+  // A compaction's start goes to the loop it names (compaction.ts): a sub-agent's leaves main's state alone.
   on('classic.SessionStart', async ($, e, next) => {
     installPingStart($, state);
-    const loop = e.source === 'compact' ? state.compacting.splice(0) : [MAIN];
-    if (loop.length !== 1) {
-      report($, state, 'warning', 'compaction-unpaired', `${PLUGIN}: ${loop.length === 0 ? 'a compaction rule-control did not see (a hook above it answered it)' : `${loop.length} overlapping compactions`} started a loop it cannot name; that loop is given every targeted rule`, 'classic.SessionStart', { loops: loop });
-      return handOn($, state, undefined, undefined, await next(e), 'an unpaired compaction', 'classic.SessionStart');
+    // Started at the first start, so a compaction's start finds it read.
+    state.namesLoop ??= engineNamesLoop($, state);
+    if (e.source === 'compact') {
+      const start = compactionStart(e.agent_id, await state.namesLoop, state.compacting);
+      state.compacting = start.compacting;
+      if (start.loop === undefined) {
+        const loops = start.unpaired;
+        // The loops in the text: one row per distinct set, a repeat of the same one not written again.
+        report($, state, 'warning', 'compaction-unpaired', `${PLUGIN}: ${loops.length === 0 ? 'a compaction rule-control did not see (a hook above it answered it)' : `${loops.length} overlapping compactions (${loops.join(', ')})`} started a loop it cannot name on an engine whose compaction start names none (before 2.1.330); that loop is given every targeted rule`, 'classic.SessionStart', { loops });
+        return handOn($, state, undefined, undefined, await next(e), 'an unpaired compaction', 'classic.SessionStart');
+      }
+      if (start.loop !== MAIN) return handOn($, state, start.loop, e.agent_type, await next(e), 'its compaction', 'classic.SessionStart');
     }
-    if (loop[0] !== MAIN) return handOn($, state, loop[0]!, undefined, await next(e), 'its compaction', 'classic.SessionStart');
     const gen = ++state.startGen;
     const result = await next(e);
     const snapshot = await snapshotOf($, state, true);
@@ -281,6 +320,11 @@ export const register: Register = (on) => {
     plog($, state, 'info', 'delivered', `${PLUGIN}: main given ${give.length} targeted ${give.length === 1 ? 'rule' : 'rules'} at ${e.source}`, 'classic.SessionStart', { loop: MAIN, source: e.source, rules: give.map((rule) => rule.path) });
     return { ...result, additionalContext: [...(result.additionalContext ?? []), render(give)] };
   }).catch(($, e, next) => {
+    // A compacted sub-agent's start: main's state is not its to reset.
+    if (e.source === 'compact' && e.agent_id) {
+      plog($, state, 'error', 'hook-threw', failureText('classic.SessionStart', next.error, `compacted agent ${e.agent_id} goes on without its targeted rules`), 'classic.SessionStart', { kind: next.error.kind, error: next.error.message, agentId: e.agent_id });
+      return next(e);
+    }
     state.startGen += 1;
     state.mainGiven = new Set();
     plog($, state, 'error', 'hook-threw', failureText('classic.SessionStart', next.error, `main is given no targeted rule at ${e.source}; every rule stays in the shared context`), 'classic.SessionStart', { kind: next.error.kind, error: next.error.message });
@@ -342,9 +386,32 @@ export const register: Register = (on) => {
     const result = await next(e);
     if (result.messages === undefined || e.trigger === 'precompute') unpair(state, key);
     return result;
-  }).catch(($, e, next) => {
-    unpair(state, e.agentId ?? MAIN);
-    plog($, state, 'error', 'hook-threw', failureText('session.compact', next.error, `the compaction of loop ${e.agentId ?? MAIN} goes on unpaired; its start gives every targeted rule`), 'session.compact', { kind: next.error.kind, error: next.error.message, agentId: e.agentId });
+  }).catch(async ($, e, next) => {
+    const loop = e.agentId ?? MAIN;
+    const detail = { kind: next.error.kind, error: next.error.message, agentId: e.agentId };
+    if (next.called) {
+      // The replay is what the compaction beneath settled to. A rejection is the compaction's own failure (the engine's
+      // or a hook's beneath): no start follows, and Claude Code reports it.
+      let result: Awaited<ReturnType<typeof next>>;
+      try {
+        result = await next(e);
+      } catch (error) {
+        unpair(state, loop);
+        plog($, state, 'debug', 'compaction-failed', `${PLUGIN}: the compaction of loop ${loop} failed beneath rule-control (${message(error)}); Claude Code reports it, and no start follows to pair`, 'session.compact', { ...detail, error: message(error) });
+        throw error;
+      }
+      // Settled: a throw is rule-control's own, past next(e); a timeout is the compaction outrunning the hook's budget,
+      // as its code past next(e) never waits. The start a compaction that went ahead fires keeps its pairing.
+      // `?.`: the result is what rule-control's own code may have failed to read.
+      const ahead = result?.messages !== undefined && e.trigger !== 'precompute';
+      if (!ahead) unpair(state, loop);
+      const after = ahead ? 'its start stays paired' : 'it fires no start to pair';
+      if (next.error.kind === 'timeout') plog($, state, 'debug', 'compaction-slow', `${PLUGIN}: the compaction of loop ${loop} outran rule-control's hook budget; it settled, and ${after}`, 'session.compact', detail);
+      else plog($, state, 'error', 'hook-threw', failureText('session.compact', next.error, `the compaction of loop ${loop} settled; ${after}`), 'session.compact', detail);
+      return result;
+    }
+    unpair(state, loop);
+    plog($, state, 'error', 'hook-threw', failureText('session.compact', next.error, `the compaction of loop ${loop} goes on untracked`), 'session.compact', detail);
     return next(e);
   });
 

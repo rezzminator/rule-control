@@ -157,7 +157,7 @@ A loop is given its rules as one block of hook context, opened by `rule-control:
 
 ### classic.SessionStart
 
-At every main-chat start (startup, resume, clear, compact, fork) reads the rules again and gives the main chat the targeted rules that name `main`. A compaction's start goes to the loop the compaction named instead (below). Each start also starts the [install count](#install-count) in the background, never waiting for it.
+At every main-chat start (startup, resume, clear, compact, fork) reads the rules again and gives the main chat the targeted rules that name `main`. A compaction's start goes to the loop it names instead (below). Each start also starts the [install count](#install-count) in the background, never waiting for it.
 
 ### prompt.context
 
@@ -173,7 +173,7 @@ Withholds a path-scoped rule (`nested_memory`) from a loop its `visible-to` leav
 
 ### session.compact
 
-Claude Code starts a compacted loop with a `SessionStart` (source `compact`) that does not say which loop compacted. `session.compact` does, so rule-control pairs each compaction with the next such start and gives that loop its own rules: a sub-agent's compaction gives it its type's rules, never the main chat's.
+Claude Code starts a compacted loop with a `SessionStart` (source `compact`). From Claude Code 2.1.330 that start names a sub-agent in its `agent_id` and carries none for the main chat, so rule-control gives the loop it names its own rules, whether or not `session.compact` reached it: a sub-agent's compaction gives it its type's rules, never the main chat's. An earlier Claude Code names no loop in the start; there `session.compact` names it, and rule-control pairs each compaction with the next such start.
 
 ### session.end
 
@@ -190,7 +190,9 @@ Rows append to `errors.jsonl`, `warnings.jsonl`, `info.jsonl` and `debug.jsonl` 
 | error, also on screen | `frontmatter-problem`, `rule-unreadable`, `rules-dir-unlisted`, `user-tier-skipped`, `discovery-failed`, `imports-kept`, `context-rewritten`, `agent-list-failed`, `loop-unresolved`, `nested-header-unread`, `hook-threw` |
 | warning | `compaction-unpaired`, `install-ping-failed` |
 | info | `delivered`: a loop given its targeted rules, with their paths |
-| debug | `shared-filtered`, `withheld`, `engine-loop` |
+| debug | `shared-filtered`, `withheld`, `engine-loop`, `compaction-failed` (a compaction that failed beneath rule-control, which Claude Code reports itself), `compaction-slow` (a compaction that outran rule-control's hook budget), `engine-version-unreadable` |
+
+`plugins/rule-control/libexec/doctor [--since <RFC3339 UTC>]` reads these files and prints one `ok`, `WARN` or `FAIL` line per check: the log folder, the error and warning events since then (24 hours by default), a stale writer lock, the files' size and the install count's state folder. It changes nothing.
 
 A missing rules directory is no error and logs nothing. Each problem with a rule file is logged once per plugin load, however often the rule is read.
 
@@ -223,7 +225,7 @@ and not retried until the next session start.
 - A fork of the main chat inherits the main chat's conversation, so it holds what the main chat was given.
 - At a session's first start, `claudeMdExcludes` is not yet known: the main chat is given its targeted rules even where that setting excludes them. From the next start on, the plugin follows the files Claude Code loaded.
 - A targeted rule that imports other files (`@path`) stays in the shared context and reaches every loop; an error line says so.
-- A compaction answered by another plugin's hook running before rule-control, or two compactions overlapping, starts a loop rule-control cannot name: that loop is given every targeted rule, and a `compaction-unpaired` warning is logged.
+- On Claude Code before 2.1.330, a compaction answered by another plugin's hook running before rule-control, or two compactions overlapping, starts a loop rule-control cannot name: that loop is given every targeted rule, and a `compaction-unpaired` warning is logged once per plugin load for each such case.
 - Managed-policy rules (the system-wide tier an administrator sets) are not read for `visible-to`.
 - A rule added mid-session that names the main chat reaches every loop until the next session start.
 - It is a convenience, not a security boundary: it fails open.

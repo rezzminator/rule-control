@@ -2,6 +2,18 @@
 
 Every release of rule-control. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `rule-control--v<version>`, with a GitHub release carrying the section below.
 
+## [Unreleased]
+
+### Fixed
+
+- A compaction another plugin's hook answered before rule-control (forward-compaction's, for one) no longer gives the main chat every targeted rule: from Claude Code 2.1.330 the compaction's start names its loop, and rule-control delivers by it. On an earlier Claude Code the `compaction-unpaired` warning is written once per plugin load for each case, not again for a repeat.
+- A compaction that fails beneath rule-control (Claude Code's own `reactive compaction did not settle ok`) is a `compaction-failed` debug row, not a `hook-threw` error: Claude Code reports that failure itself.
+- The plugin log writer no longer leaves its lock held after a killed write: the lock is a file holding `{pid} {epoch} {batch}`, broken when its holder is dead, a live holder is over 30 s old or it stays empty, and a write the hook timeout cuts short after its append is not written again. Each write runs in `/`, so a removed session directory no longer fails it.
+
+### Added
+
+- `plugins/rule-control/libexec/doctor` checks the plugin's health: its log folder, the error and warning events of the last 24 hours (or since `--since`), a stale writer lock, the log files' size and the install count's state folder, one `ok`/`WARN`/`FAIL` line each. It only reads.
+
 ## [0.2.0] — 2026-12-01
 
 ### Added

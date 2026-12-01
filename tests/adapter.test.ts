@@ -6,7 +6,7 @@ import { MARKER } from '../plugins/rule-control/src/rules.ts';
 // the session's agents, and the hooks the module registers, driven the way
 // Claude Code drives them.
 type Hook = (...args: any[]) => any;
-type Options = { env?: Record<string, string>; root?: string; links?: Record<string, string>; agents?: Array<{ id: string; type: string }>; unlistable?: string; rootError?: string; listError?: string; envErrors?: Record<string, number> };
+type Options = { env?: Record<string, string>; root?: string; links?: Record<string, string>; agents?: Array<{ id: string; type: string }>; unlistable?: string; rootError?: string; listError?: string; envErrors?: Record<string, number>; engine?: 'names' | 'silent' | 'unreadable' };
 
 const HOME = '/u';
 const ROOT = '/w/proj';
@@ -62,6 +62,11 @@ function engine(files: Record<string, string> = FILES, options: Options = {}) {
     session: {
       root: async () => { if (options.rootError !== undefined) throw new Error(options.rootError); return options.root ?? ROOT; },
       id: async () => 'sess-1',
+      // Claude Code from 2.1.330 names a compacted sub-agent in its SessionStart's agent_id; before it, the start names nothing.
+      version: async () => {
+        if (options.engine === 'unreadable') throw new Error('session.version is not a function');
+        return options.engine === 'silent' ? { version: '2.1.316', base: '2.1.316' } : { version: '2.1.331', base: '2.1.331' };
+      },
     },
     process: { run: async (argv: string[]) => { runs.push(argv); return { exitCode: 0, stdout: '', stderr: '' }; } },
     // Claude Code puts the plugin's name before each line.
@@ -99,7 +104,9 @@ function engine(files: Record<string, string> = FILES, options: Options = {}) {
   };
   register(on as never, {} as never);
   const fire = (name: string, e: unknown, next: Hook) => hooks.get(name)!($, e, next);
-  const caught = (name: string, e: unknown, next: Hook) => catches.get(name)!($, e, Object.assign(next, { error: { kind: 'throw', message: 'forced hook failure', budget: 100 } }));
+  // called: the failed hook had called next() before it failed.
+  const caught = (name: string, e: unknown, next: Hook, called = false, kind: 'throw' | 'timeout' = 'throw') => catches.get(name)!($, e, Object.assign(next, { error: { kind, message: 'forced hook failure', budget: 100 }, called }));
+  const start = (agentId: string | undefined) => ({ source: 'compact', ...(agentId !== undefined && (options.engine ?? 'names') === 'names' ? { agent_id: agentId } : {}) });
   return {
     screen,
     fire,
@@ -117,11 +124,12 @@ function engine(files: Record<string, string> = FILES, options: Options = {}) {
       const result = await fire('prompt.attachment', { type: 'nested_memory', text: `Contents of ${path}:\n\nBody.`, origin: 'engine', agentId }, async () => { passed = true; return { text: 'kept' }; });
       return passed ? 'delivered' : (result as { text: null }).text === null ? 'withheld' : 'other';
     },
-    // Claude Code fires SessionStart (compact) for every compaction, main's or a sub-agent's, with nothing naming the loop:
-    // inside the engine's own summary (native), or after a hook's answer is installed (install); a vetoed one fires none.
+    // Claude Code fires SessionStart (compact) for every compaction, main's or a sub-agent's, naming a sub-agent in agent_id
+    // (an engine before 2.1.330 names none): inside the engine's own summary (native), or after a hook's answer is installed
+    // (install); a vetoed one fires none.
     compact: async (agentId: string | undefined, how: 'native' | 'install' | 'skip' = 'native') => {
       let started: { additionalContext?: string[] } | undefined;
-      const restart = async () => (await fire('classic.SessionStart', { source: 'compact' }, async () => ({}))) as { additionalContext?: string[] };
+      const restart = async () => (await fire('classic.SessionStart', start(agentId), async () => ({}))) as { additionalContext?: string[] };
       const result = await fire('session.compact', { trigger: 'auto', agentId, messages: [] }, async () => {
         if (how === 'skip') return { skip: 'held' };
         if (how === 'native') started = await restart();
@@ -130,13 +138,14 @@ function engine(files: Record<string, string> = FILES, options: Options = {}) {
       if (how === 'install') started = await restart();
       return { result, started: started === undefined ? undefined : text(started) };
     },
-    restart: async () => text((await fire('classic.SessionStart', { source: 'compact' }, async () => ({}))) as { additionalContext?: string[] }),
+    // A compaction's start alone: one a hook above rule-control answered, so session.compact never reached it.
+    restart: async (agentId?: string) => text((await fire('classic.SessionStart', start(agentId), async () => ({}))) as { additionalContext?: string[] }),
     // Settles the log chain the way session end does, then the rows written, by level file.
     rows: async () => {
       await fire('session.end', {}, async () => ({}));
       return runs.flatMap((argv) => {
         const out: Array<{ file: string; dir: string; row: Record<string, any> }> = [];
-        for (let i = 6; i < argv.length; i += 2) out.push({ dir: argv[4]!, file: argv[i]!, row: JSON.parse(argv[i + 1]!) });
+        for (let i = 9; i < argv.length; i += 2) out.push({ dir: argv[4]!, file: argv[i]!, row: JSON.parse(argv[i + 1]!) });
         return out;
       });
     },
@@ -219,8 +228,29 @@ describe('a session', () => {
     expect(main).not.toContain('AGENT-ONLY');
   });
 
-  it('gives a compaction it did not see, or one of two overlapping, every rule the shared context left out, and logs it', async () => {
+  it('gives a compacted loop the rules of the loop its start names, whether rule-control saw the compaction or not, and warns of none', async () => {
     const eng = engine();
+    await eng.startMain();
+    await eng.context(SHARED);
+    await eng.startAgent('a1', 'planner');
+    const main = await eng.restart();
+    for (const word of ['MAIN-ONLY', 'USER-MAIN', 'NOT-PLANNER']) expect(main).toContain(word);
+    for (const word of ['AGENT-ONLY', 'PARENT-AGENT']) expect(main).not.toContain(word);
+    const agent = await eng.restart('a1');
+    for (const word of ['AGENT-ONLY', 'PARENT-AGENT']) expect(agent).toContain(word);
+    for (const word of ['MAIN-ONLY', 'USER-MAIN', 'NOT-PLANNER']) expect(agent).not.toContain(word);
+    // Two overlapping compactions seen, their starts in the other order.
+    await eng.fire('session.compact', { trigger: 'auto', agentId: 'a1', messages: [] }, async () => ({ messages: [] }));
+    await eng.fire('session.compact', { trigger: 'auto', messages: [] }, async () => ({ messages: [] }));
+    expect(await eng.restart()).not.toContain('AGENT-ONLY');
+    expect(await eng.restart('a1')).not.toContain('MAIN-ONLY');
+    const rows = await eng.rows();
+    expect(rows.filter((r) => r.row.event === 'delivered').map((r) => r.row.detail.loop)).toEqual(['main', 'planner', 'main', 'planner', 'main', 'planner']);
+    expect(rows.filter((r) => r.file === 'warnings.jsonl')).toEqual([]);
+  });
+
+  it.each(['silent', 'unreadable'] as const)('on an engine whose start names no loop (%s version), gives a compaction it did not see, or one of two overlapping, every rule the shared context left out, and warns once per loop', async (kind) => {
+    const eng = engine(FILES, { engine: kind });
     await eng.startMain();
     await eng.context(SHARED);
     await eng.startAgent('a1', 'planner');
@@ -231,7 +261,16 @@ describe('a session', () => {
     for (const restart of [await eng.restart(), await eng.restart()]) expect(restart).toContain('AGENT-ONLY');
     // Paired again from the next compaction on.
     expect((await eng.compact('a1', 'install')).started).not.toContain('MAIN-ONLY');
-    expect((await eng.rows()).filter((r) => r.row.event === 'compaction-unpaired' && r.file === 'warnings.jsonl').length).toBeGreaterThan(0);
+    // The second unseen start repeats the first's warning: it is not written again.
+    expect(await eng.restart()).toContain('MAIN-ONLY');
+    const rows = await eng.rows();
+    expect(rows.filter((r) => r.row.event === 'engine-version-unreadable').map((r) => [r.file, r.row.msg])).toEqual(kind === 'silent' ? [] : [
+      ['debug.jsonl', 'rule-control: reading the Claude Code version failed: session.version is not a function; each compaction is paired with the next start, as before 2.1.330'],
+    ]);
+    expect(rows.filter((r) => r.row.event === 'compaction-unpaired').map((r) => [r.file, r.row.msg])).toEqual([
+      ['warnings.jsonl', 'rule-control: a compaction rule-control did not see (a hook above it answered it) started a loop it cannot name on an engine whose compaction start names none (before 2.1.330); that loop is given every targeted rule'],
+      ['warnings.jsonl', 'rule-control: 2 overlapping compactions (a1, main) started a loop it cannot name on an engine whose compaction start names none (before 2.1.330); that loop is given every targeted rule'],
+    ]);
   });
 
   it('gives a compacting loop nothing names every rule the shared context left out, and logs it', async () => {
@@ -283,6 +322,50 @@ describe('failing open', () => {
     await eng.caught('classic.SessionStart', { source: 'startup' }, async () => ({}));
     expect(eng.screen.some((line) => line.includes('classic.SessionStart failed') && line.includes('forced hook failure'))).toBe(true);
     expect(await eng.context(SHARED)).toContain(`${RULES}/main.md`);
+  });
+
+  it('logs a compaction that failed beneath it at debug, and only its own failure as an error, keeping a compaction that went ahead paired', async () => {
+    const eng = engine(FILES, { engine: 'silent' });
+    await eng.startMain();
+    await eng.context(SHARED);
+    await eng.startAgent('a1', 'planner');
+    const failed = async () => { throw new Error('reactive compaction did not settle ok'); };
+    const compacted = async () => ({ messages: [] });
+    await expect(eng.caught('session.compact', { trigger: 'auto', messages: [] }, failed, true)).rejects.toThrow('reactive compaction did not settle ok');
+    await eng.caught('session.compact', { trigger: 'auto', agentId: 'a1', messages: [] }, compacted);
+    // Its own throw past a next(e) that settled (a result it cannot read), then the compaction outrunning its budget.
+    const unreadable = async () => null;
+    await expect(eng.fire('session.compact', { trigger: 'auto', agentId: 'a1', messages: [] }, unreadable)).rejects.toThrow(TypeError);
+    expect(await eng.caught('session.compact', { trigger: 'auto', agentId: 'a1', messages: [] }, unreadable, true)).toBeNull();
+    // A compaction that went ahead under a failed hook keeps its start paired.
+    await eng.fire('session.compact', { trigger: 'auto', agentId: 'a1', messages: [] }, compacted);
+    expect(await eng.caught('session.compact', { trigger: 'auto', agentId: 'a1', messages: [] }, compacted, true)).toEqual({ messages: [] });
+    const agent = await eng.restart();
+    expect(agent).toContain('AGENT-ONLY');
+    expect(agent).not.toContain('MAIN-ONLY');
+    await eng.fire('session.compact', { trigger: 'auto', messages: [] }, compacted);
+    await eng.caught('session.compact', { trigger: 'auto', messages: [] }, compacted, true, 'timeout');
+    const main = await eng.restart();
+    expect(main).toContain('MAIN-ONLY');
+    expect(main).not.toContain('AGENT-ONLY');
+    const rows = await eng.rows();
+    expect(rows.filter((r) => ['hook-threw', 'compaction-failed', 'compaction-slow'].includes(r.row.event)).map((r) => [r.file, r.row.msg])).toEqual([
+      ['debug.jsonl', 'rule-control: the compaction of loop main failed beneath rule-control (reactive compaction did not settle ok); Claude Code reports it, and no start follows to pair'],
+      ['errors.jsonl', 'rule-control: session.compact failed; the compaction of loop a1 goes on untracked (throw: forced hook failure)'],
+      ['errors.jsonl', 'rule-control: session.compact failed; the compaction of loop a1 settled; it fires no start to pair (throw: forced hook failure)'],
+      ['errors.jsonl', 'rule-control: session.compact failed; the compaction of loop a1 settled; its start stays paired (throw: forced hook failure)'],
+      ['debug.jsonl', "rule-control: the compaction of loop main outran rule-control's hook budget; it settled, and its start stays paired"],
+    ]);
+    expect(rows.filter((r) => r.row.event === 'compaction-unpaired')).toEqual([]);
+  });
+
+  it('a failed compacted sub-agent start leaves main\'s rules where they were', async () => {
+    const eng = engine();
+    await eng.startMain();
+    await eng.context(SHARED);
+    await eng.caught('classic.SessionStart', { source: 'compact', agent_id: 'a1' }, async () => ({}));
+    expect(eng.screen).toContain('rule-control: classic.SessionStart failed; compacted agent a1 goes on without its targeted rules (throw: forced hook failure)');
+    expect(await eng.context(SHARED)).toEqual([`${ROOT}/CLAUDE.md`, `${RULES}/all.md`, `${RULES}/bad.md`]);
   });
 
   it('a failed shared-context hook leaves every rule shared, so sub-agents are handed nothing twice', async () => {
