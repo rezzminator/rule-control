@@ -2,7 +2,7 @@
 
 Every release of rule-control. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `rule-control--v<version>`, with a GitHub release carrying the section below.
 
-## [Unreleased]
+## [0.3.2] — 2026-12-03
 
 ### Added
 
