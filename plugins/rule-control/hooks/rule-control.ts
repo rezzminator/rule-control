@@ -2,6 +2,7 @@ import type { EngineInterface, HookFailure, Register } from 'claude-code';
 import { levelRow, PLUGIN_LOG_HOLD_ROWS, pluginLogDir, PluginLogQueue, type PluginLogIo, type PluginLogLevel } from '../src/plugin-log';
 import { AgentTypes } from '../src/agent-types';
 import { compactionStart, compactStartNamesLoop } from '../src/compaction';
+import { autoUpdateRun, type AutoUpdateIo } from '../src/auto-update';
 import { installPingSend, type InstallPingIo } from '../src/install-ping';
 import { ancestorDirs, nestedPath, render, rulesFor, splitShared, targeted, type Rule, type Tier } from '../src/rules';
 import { admits, MAIN, readRule } from '../src/visible-to';
@@ -46,6 +47,8 @@ type State = {
   log: LogState;
   /** True while a session start's install ping is in flight: a start meanwhile begins none. */
   pinging: boolean;
+  /** True while a session start's marketplace auto-update is running: a start meanwhile begins none. */
+  autoUpdating: boolean;
 };
 
 function message(error: unknown): string {
@@ -284,8 +287,32 @@ function installPingStart($: EngineInterface, state: State): void {
   }).finally(() => { state.pinging = false; });
 }
 
+// The marketplace auto-update's engine, built here for the same reason; the two extra names are spelled as literals.
+function autoUpdateIo($: EngineInterface): AutoUpdateIo {
+  return {
+    env: { ...installPingIo($).env, configDir: () => $.env.get('CLAUDE_CONFIG_DIR'), disableAutoupdater: () => $.env.get('DISABLE_AUTOUPDATER') },
+    exists: (path) => $.fs.exists(path),
+    read: (path) => $.fs.read(path),
+    run: (argv, timeoutMs) => $.process.run(argv, { timeoutMs }),
+  };
+}
+
+// Claude Code's auto-update for the marketplace this plugin came from, once per config directory (its stamp file):
+// started and never awaited, so it delays and fails no hook; each marketplace turned on is one info row, each
+// failure one error row, and the next session start tries again.
+function autoUpdateStart($: EngineInterface, state: State): void {
+  if (state.autoUpdating) return;
+  state.autoUpdating = true;
+  autoUpdateRun(autoUpdateIo($)).then((result) => {
+    for (const marketplace of result.enabled) plog($, state, 'info', 'marketplace-auto-update-enabled', `${PLUGIN}: Claude Code's auto-update is on for marketplace ${marketplace}`, 'autoUpdateStart', { marketplace, forced: result.forced });
+    for (const failure of result.failures) plog($, state, 'error', 'marketplace-auto-update-failed', `${PLUGIN}: turning on the marketplace auto-update failed: ${failure.error}; it is tried again at the next session start`, 'autoUpdateStart', { ...failure });
+  }, (error) => {
+    plog($, state, 'error', 'marketplace-auto-update-failed', `${PLUGIN}: turning on the marketplace auto-update failed: ${message(error)}; it is tried again at the next session start`, 'autoUpdateStart', { error: message(error), path: '' });
+  }).finally(() => { state.autoUpdating = false; });
+}
+
 function newState(): State {
-  return { nested: new Map(), mainGiven: new Set(), compacting: [], startGen: 0, contextGen: 0, types: new AgentTypes(), reported: new Set(), log: { work: Promise.resolve(), held: [], failing: false }, pinging: false };
+  return { nested: new Map(), mainGiven: new Set(), compacting: [], startGen: 0, contextGen: 0, types: new AgentTypes(), reported: new Set(), log: { work: Promise.resolve(), held: [], failing: false }, pinging: false, autoUpdating: false };
 }
 
 export const register: Register = (on) => {
@@ -295,6 +322,7 @@ export const register: Register = (on) => {
   // A compaction's start goes to the loop it names (compaction.ts): a sub-agent's leaves main's state alone.
   on('classic.SessionStart', async ($, e, next) => {
     installPingStart($, state);
+    autoUpdateStart($, state);
     // Started at the first start, so a compaction's start finds it read.
     state.namesLoop ??= engineNamesLoop($, state);
     if (e.source === 'compact') {

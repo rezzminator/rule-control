@@ -73,6 +73,7 @@ function engine(files: Record<string, string> = FILES, options: Options = {}) {
     ui: { log: (text: string) => { screen.push(`rule-control: ${text}`); } },
     agent: { list: async () => { if (options.listError !== undefined) throw new Error(options.listError); return options.agents ?? []; } },
     fs: {
+      exists: async (path: string) => resolve(path) in files,
       list: async (dir: string) => {
         if (dir === options.unlistable) throw new Error(`EACCES: permission denied, scandir '${dir}'`);
         const real = resolve(dir);
