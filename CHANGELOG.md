@@ -2,6 +2,12 @@
 
 Every release of rule-control. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `rule-control--v<version>`, with a GitHub release carrying the section below.
 
+## [0.3.1] — 2026-12-03
+
+### Changed
+
+- The install count is sent silently: the session start that creates the install id no longer prints or logs a notice that the count is on. What is sent, the opt-out variables and the `install-ping-failed` warning are unchanged.
+
 ## [0.3.0] — 2026-12-01
 
 ### Fixed
